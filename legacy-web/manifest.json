@@ -1,0 +1,18 @@
+{
+  "name": "DocuSnap — Offline Photo Encoder & Converter",
+  "short_name": "DocuSnap",
+  "description": "Offline photo documentation encoder for PR, PO, AR, and reports. Convert pictures directly to PDF, Word, Excel, CSV, and HTML.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#2563eb",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

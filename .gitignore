@@ -1,0 +1,13 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+__pycache__/
+*.idsig
+legacy-web/android-apk/build/
+legacy-web/android-apk/*.keystore
+legacy-web/DocuSnap.apk
+legacy-web/android-apk/sdk/
