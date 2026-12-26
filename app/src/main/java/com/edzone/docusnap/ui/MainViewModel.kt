@@ -65,7 +65,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         repo.saveSettings(settings)
     }
 
-    private fun readUriToPages(ctx: Application, uri: Uri): Pair<String, List<ScannedPage>> {
+    private suspend fun readUriToPages(ctx: Application, uri: Uri): Pair<String, List<ScannedPage>> {
         val mime = (ctx.contentResolver.getType(uri) ?: "").lowercase(Locale.US)
         val path = uri.toString().lowercase(Locale.US)
         val displayName = resolveDisplayName(ctx, uri)
