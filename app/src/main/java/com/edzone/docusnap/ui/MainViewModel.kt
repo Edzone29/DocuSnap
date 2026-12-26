@@ -15,6 +15,7 @@ import com.edzone.docusnap.data.ScannedPage
 import com.edzone.docusnap.data.StorageRepository
 import com.edzone.docusnap.export.OtherExporters
 import com.edzone.docusnap.export.PdfExporter
+import com.edzone.docusnap.ocr.DocumentImporter
 import com.edzone.docusnap.ocr.OcrProcessor
 import com.edzone.docusnap.util.FileUtils
 import kotlinx.coroutines.Dispatchers
@@ -34,7 +35,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var activeDoc by mutableStateOf<ScanDocument?>(null)
         private set
+    var convertDocs by mutableStateOf<List<ScanDocument>>(emptyList())
+        private set
+    var convertTargetFormat by mutableStateOf(DocFormat.PDF)
     var isScanning by mutableStateOf(false)
+        private set
+    var isConverting by mutableStateOf(false)
         private set
     var statusMessage by mutableStateOf<String?>(null)
         private set
@@ -43,9 +49,129 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearMessage() { statusMessage = null }
 
+    fun clearConvertQueue() { convertDocs = emptyList() }
+
+    fun removeConvertDoc(id: String) {
+        convertDocs = convertDocs.filterNot { it.id == id }
+    }
+
+    fun openDocInConvert(doc: ScanDocument) {
+        convertDocs = listOf(doc)
+        convertTargetFormat = doc.recommendedFormat
+    }
+
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         settings = transform(settings)
         repo.saveSettings(settings)
+    }
+
+    private fun readUriToPages(ctx: Application, uri: Uri): Pair<String, List<ScannedPage>> {
+        val mime = (ctx.contentResolver.getType(uri) ?: "").lowercase(Locale.US)
+        val path = uri.toString().lowercase(Locale.US)
+        val displayName = resolveDisplayName(ctx, uri)
+        val pages = when {
+            mime.contains("wordprocessingml") || path.endsWith(".docx") || displayName.lowercase(Locale.US).endsWith(".docx") ->
+                DocumentImporter.importDocx(ctx, uri)
+            mime.contains("spreadsheetml") || path.endsWith(".xlsx") || displayName.lowercase(Locale.US).endsWith(".xlsx") ->
+                DocumentImporter.importXlsx(ctx, uri)
+            mime == "application/pdf" || path.endsWith(".pdf") || displayName.lowercase(Locale.US).endsWith(".pdf") ->
+                OcrProcessor.renderPdfPages(ctx, uri).map { bmp ->
+                    try { OcrProcessor.processBitmap(bmp, repo.scansDir) } finally { bmp.recycle() }
+                }
+            else -> {
+                val bmp = OcrProcessor.decodeBitmap(ctx, uri)
+                if (bmp != null) {
+                    try { listOf(OcrProcessor.processBitmap(bmp, repo.scansDir)) } finally { bmp.recycle() }
+                } else emptyList()
+            }
+        }
+        return displayName to pages
+    }
+
+    private fun resolveDisplayName(ctx: Application, uri: Uri): String {
+        runCatching {
+            ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) return c.getString(0) ?: ""
+            }
+        }
+        return uri.lastPathSegment ?: ""
+    }
+
+    /** Dedicated Convert page loader: accepts Photos, PDF, Word (.docx), and Excel (.xlsx). */
+    fun loadConvertUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            isConverting = true
+            statusMessage = "Reading ${uris.size} file(s)..."
+            try {
+                val loaded = withContext(Dispatchers.IO) {
+                    uris.mapNotNull { uri ->
+                        val (displayName, pages) = readUriToPages(ctx, uri)
+                        if (pages.isEmpty()) return@mapNotNull null
+                        val first = pages.first()
+                        val cleanName = displayName.substringBeforeLast('.').trim()
+                        val title = cleanName.ifEmpty { OcrProcessor.suggestFilename(first.detectedDocType, first.rawText) }
+                        ScanDocument(
+                            title = title,
+                            docType = first.detectedDocType,
+                            date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
+                            pages = pages,
+                            recommendedFormat = first.detectedFormat
+                        )
+                    }
+                }
+                if (loaded.isEmpty()) {
+                    statusMessage = "Could not read selected file(s). Use JPG, PNG, PDF, DOCX, or XLSX."
+                    return@launch
+                }
+                convertDocs = loaded
+                // Smart default target format pre-selected in the dropdown
+                convertTargetFormat = loaded.first().recommendedFormat
+                var curHist = history
+                withContext(Dispatchers.IO) {
+                    loaded.forEach { curHist = repo.saveDocument(it) }
+                }
+                history = curHist
+                statusMessage = "Loaded ${loaded.size} file(s). Pick output format and tap Convert."
+            } catch (e: Exception) {
+                statusMessage = "Load failed: ${e.message}"
+            } finally {
+                isConverting = false
+            }
+        }
+    }
+
+    fun runBatchConvert(format: DocFormat = convertTargetFormat) {
+        if (convertDocs.isEmpty()) return
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            isConverting = true
+            var count = 0
+            var last: Pair<Uri, String>? = null
+            var lastName = ""
+            withContext(Dispatchers.IO) {
+                convertDocs.forEach { doc ->
+                    runCatching {
+                        val bytes = OtherExporters.exportByFormat(doc, format, settings)
+                        val name = FileUtils.safeFilename(doc.title, format)
+                        val uri = FileUtils.saveToDownloads(ctx, name, format.mime, bytes)
+                        if (uri != null) {
+                            count++
+                            last = uri to format.mime
+                            lastName = name
+                        }
+                    }
+                }
+            }
+            isConverting = false
+            lastSavedFile = last
+            statusMessage = when {
+                count == 1 -> "Saved to Downloads/$lastName"
+                count > 1 -> "Saved to Downloads/ ($count ${format.label} files)"
+                else -> "Conversion failed."
+            }
+        }
     }
 
     fun scanUris(uris: List<Uri>, appendToActive: Boolean = false) {
@@ -53,25 +179,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val ctx = getApplication<Application>()
         viewModelScope.launch {
             isScanning = true
-            statusMessage = "Scanning ${uris.size} item(s) offline..."
+            statusMessage = "Scanning ${uris.size} page(s) offline..."
             try {
                 val newPages = withContext(Dispatchers.IO) {
-                    val collected = mutableListOf<ScannedPage>()
-                    for (uri in uris) {
-                        val mime = ctx.contentResolver.getType(uri) ?: ""
-                        if (mime == "application/pdf" || uri.toString().lowercase(Locale.US).endsWith(".pdf")) {
-                            val pdfBitmaps = OcrProcessor.renderPdfPages(ctx, uri)
-                            for (bmp in pdfBitmaps) {
-                                collected.add(OcrProcessor.processBitmap(bmp, repo.scansDir))
-                                bmp.recycle()
-                            }
-                        } else {
-                            val bmp = OcrProcessor.decodeBitmap(ctx, uri) ?: continue
-                            collected.add(OcrProcessor.processBitmap(bmp, repo.scansDir))
-                            bmp.recycle()
-                        }
-                    }
-                    collected
+                    uris.flatMap { uri -> readUriToPages(ctx, uri).second }
                 }
                 if (newPages.isEmpty()) {
                     statusMessage = "Could not read selected file(s)."

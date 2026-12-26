@@ -29,8 +29,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,24 +59,36 @@ class MainActivity : ComponentActivity() {
 
 private enum class AppTab(val label: String) {
     SCAN("Scan"),
+    CONVERT("Convert"),
     HISTORY("History"),
     SETTINGS("Settings")
 }
+
+private val CONVERT_MIME_TYPES = arrayOf(
+    "image/*",
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DocuSnapApp(vm: MainViewModel, activity: Activity) {
     var activeTab by remember { mutableStateOf(AppTab.SCAN) }
     val snackbarHostState = remember { SnackbarHostState() }
-    val ctx = LocalContext.current
 
-    // Gallery multi-image or PDF picker
-    val pickFilesLauncher = rememberLauncherForActivityResult(
+    // Camera scanner fallback picker (Scan tab)
+    val scanFallbackPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris: List<Uri> ->
-        if (uris.isNotEmpty()) {
-            vm.scanUris(uris, appendToActive = vm.activeDoc != null)
-        }
+        if (uris.isNotEmpty()) vm.scanUris(uris, appendToActive = vm.activeDoc != null)
+    }
+
+    // Dedicated Convert tab picker (accepts JPG/PNG, PDF, DOCX, XLSX)
+    val convertFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) vm.loadConvertUris(uris)
     }
 
     // ML Kit Document Scanner (auto corner crop, perspective flatten, shadow cleanup)
@@ -87,9 +99,7 @@ private fun DocuSnapApp(vm: MainViewModel, activity: Activity) {
         if (result.resultCode == Activity.RESULT_OK) {
             val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
             val uris = scanResult?.pages?.map { it.imageUri } ?: emptyList()
-            if (uris.isNotEmpty()) {
-                vm.scanUris(uris, appendToActive = appendOnScan)
-            }
+            if (uris.isNotEmpty()) vm.scanUris(uris, appendToActive = appendOnScan)
         }
     }
 
@@ -101,18 +111,16 @@ private fun DocuSnapApp(vm: MainViewModel, activity: Activity) {
             .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
             .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
             .build()
-        val scanner = GmsDocumentScanning.getClient(options)
-        scanner.getStartScanIntent(activity)
+        GmsDocumentScanning.getClient(options)
+            .getStartScanIntent(activity)
             .addOnSuccessListener { intentSender ->
                 scannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
             }
             .addOnFailureListener {
-                // Fallback to multi-image picker if Play Services scanner unavailable
-                pickFilesLauncher.launch(arrayOf("image/*", "application/pdf"))
+                scanFallbackPicker.launch(arrayOf("image/*"))
             }
     }
 
-    // Show status snackbar with optional "Open" button after saving
     val msg = vm.statusMessage
     LaunchedEffect(msg) {
         if (!msg.isNullOrBlank()) {
@@ -122,9 +130,7 @@ private fun DocuSnapApp(vm: MainViewModel, activity: Activity) {
                 actionLabel = if (hasOpen) "Open" else null,
                 duration = SnackbarDuration.Short
             )
-            if (res == SnackbarResult.ActionPerformed && hasOpen) {
-                vm.openLastSaved()
-            }
+            if (res == SnackbarResult.ActionPerformed && hasOpen) vm.openLastSaved()
             vm.clearMessage()
         }
     }
@@ -137,7 +143,7 @@ private fun DocuSnapApp(vm: MainViewModel, activity: Activity) {
                     Column {
                         Text("DocuSnap", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                         Text(
-                            "Offline OCR · ${vm.settings.watermarkText.ifBlank { "edzone" }}",
+                            "${activeTab.label} · ${vm.settings.watermarkText.ifBlank { "edzone" }}",
                             fontSize = 11.5.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -151,9 +157,7 @@ private fun DocuSnapApp(vm: MainViewModel, activity: Activity) {
                         )
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
             )
         },
         bottomBar = {
@@ -163,6 +167,12 @@ private fun DocuSnapApp(vm: MainViewModel, activity: Activity) {
                     onClick = { activeTab = AppTab.SCAN },
                     icon = { Icon(Icons.Outlined.DocumentScanner, contentDescription = "Scan") },
                     label = { Text(AppTab.SCAN.label) }
+                )
+                NavigationBarItem(
+                    selected = activeTab == AppTab.CONVERT,
+                    onClick = { activeTab = AppTab.CONVERT },
+                    icon = { Icon(Icons.Outlined.SwapHoriz, contentDescription = "Convert") },
+                    label = { Text(AppTab.CONVERT.label) }
                 )
                 NavigationBarItem(
                     selected = activeTab == AppTab.HISTORY,
@@ -190,13 +200,20 @@ private fun DocuSnapApp(vm: MainViewModel, activity: Activity) {
                     vm = vm,
                     onScan = { launchDocumentScanner(append = false) },
                     onAddPages = { launchDocumentScanner(append = true) },
-                    onPickFiles = { pickFilesLauncher.launch(arrayOf("image/*", "application/pdf")) }
+                    onSendToConvert = { doc ->
+                        vm.openDocInConvert(doc)
+                        activeTab = AppTab.CONVERT
+                    }
+                )
+                AppTab.CONVERT -> ConvertScreen(
+                    vm = vm,
+                    onPickFiles = { convertFilePicker.launch(CONVERT_MIME_TYPES) }
                 )
                 AppTab.HISTORY -> HistoryScreen(
                     vm = vm,
-                    onOpen = { doc ->
-                        vm.openFromHistory(doc)
-                        activeTab = AppTab.SCAN
+                    onOpenConvert = { doc ->
+                        vm.openDocInConvert(doc)
+                        activeTab = AppTab.CONVERT
                     }
                 )
                 AppTab.SETTINGS -> SettingsScreen(vm = vm)
@@ -205,12 +222,13 @@ private fun DocuSnapApp(vm: MainViewModel, activity: Activity) {
     }
 }
 
+/* ==================== PAGE 1: SCAN (CAMERA ONLY) ==================== */
 @Composable
 private fun ScanScreen(
     vm: MainViewModel,
     onScan: () -> Unit,
     onAddPages: () -> Unit,
-    onPickFiles: () -> Unit
+    onSendToConvert: (ScanDocument) -> Unit
 ) {
     val doc = vm.activeDoc
     LazyColumn(
@@ -218,7 +236,6 @@ private fun ScanScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Primary Capture Card
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -226,44 +243,26 @@ private fun ScanScreen(
                 modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Camera document scanner", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        "Photo in. Ready file out.",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        "Scan one or more pages offline with auto-crop and convert to Word (.docx), Excel (.xlsx), PDF, CSV, HTML, or TXT.",
+                        "Auto-crops corners, flattens tilted paper, removes shadows, and reads text offline with logos and signatures.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        Button(
-                            onClick = onScan,
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Icon(Icons.Outlined.DocumentScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Scan doc")
-                        }
-                        OutlinedButton(
-                            onClick = onPickFiles,
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Pick file")
-                        }
+                    Button(
+                        onClick = onScan,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Outlined.DocumentScanner, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (doc == null) "Start scanning" else "Scan new document")
                     }
-                    if (vm.isScanning) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    }
+                    if (vm.isScanning) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
             }
         }
 
-        // Active Document Result & Export Studio
         if (doc != null) {
             item {
                 Card(
@@ -271,29 +270,23 @@ private fun ScanScreen(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 "${doc.docType} · ${doc.pages.size} page(s)",
                                 fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f)
                             )
-                            TextButton(onClick = { vm.clearActiveDoc() }) { Text("New scan") }
+                            TextButton(onClick = { vm.clearActiveDoc() }) { Text("Clear") }
                         }
-
                         OutlinedTextField(
                             value = doc.title,
                             onValueChange = { vm.updateActiveTitle(it) },
-                            label = { Text("File name") },
+                            label = { Text("Document name") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-
-                        // Multi-page controls
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
                                 onClick = onAddPages,
@@ -314,60 +307,19 @@ private fun ScanScreen(
                                 Text("Print")
                             }
                         }
-
-                        // Export All + Share Recommended
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            Button(
-                                onClick = { vm.exportAndSave(doc, doc.recommendedFormat) },
-                                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("Save ${doc.recommendedFormat.label}")
-                            }
-                            FilledTonalButton(
-                                onClick = { vm.exportAllFormats(doc) },
-                                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("Export all")
-                            }
-                        }
-
-                        // Format grid (real OOXML .docx, .xlsx, native .pdf, .csv, .html, .txt)
-                        val rows = DocFormat.entries.chunked(3)
-                        rows.forEach { rowFormats ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                rowFormats.forEach { fmt ->
-                                    OutlinedButton(
-                                        onClick = { vm.exportAndSave(doc, fmt) },
-                                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
-                                        shape = RoundedCornerShape(10.dp)
-                                    ) {
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text(fmt.label, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
-                                            Text(".${fmt.ext}", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Share button
-                        OutlinedButton(
-                            onClick = { vm.batchShareDocs(listOf(doc), doc.recommendedFormat) },
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                        Button(
+                            onClick = { onSendToConvert(doc) },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Outlined.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Share ${doc.recommendedFormat.label}")
+                            Text("Choose format & convert")
                         }
                     }
                 }
             }
 
-            // Before / After Page Cards
             itemsIndexed(doc.pages, key = { _, p -> p.id }) { idx, page ->
                 PageVerifyCard(
                     index = idx,
@@ -385,16 +337,194 @@ private fun ScanScreen(
             }
         }
 
-        item {
-            Text(
-                "${vm.settings.watermarkText.ifBlank { "edzone" }} · DocuSnap",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-            )
-        }
+        item { WatermarkFooter(vm.settings.watermarkText) }
     }
+}
+
+/* ==================== PAGE 2: CONVERT (SEPARATE FILE CONVERTER) ==================== */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ConvertScreen(
+    vm: MainViewModel,
+    onPickFiles: () -> Unit
+) {
+    val queue = vm.convertDocs
+    var dropdownExpanded by remember { mutableStateOf(false) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Step 1: Upload File(s)
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("1. Upload file(s)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Supports Photos (JPG/PNG), PDF, Word (.docx), and Excel (.xlsx). Pick one or multiple files to batch convert.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = onPickFiles,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(19.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (queue.isEmpty()) "Choose file(s)" else "Choose different file(s)")
+                    }
+                    if (vm.isConverting) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+        }
+
+        // Loaded File Preview Cards
+        if (queue.isNotEmpty()) {
+            item {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp)
+                ) {
+                    Text("${queue.size} file(s) ready", fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                    TextButton(onClick = { vm.clearConvertQueue() }) { Text("Clear") }
+                }
+            }
+
+            items(queue, key = { it.id }) { doc ->
+                val snippet = doc.pages.firstOrNull()?.rawText?.trim()?.replace("\n", " ")?.take(140) ?: ""
+                val rowsCount = doc.pages.sumOf { it.tableRows.size }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(doc.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "${doc.docType} · ${doc.pages.size} page(s) · $rowsCount line/row(s)",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (queue.size > 1) {
+                                IconButton(onClick = { vm.removeConvertDoc(doc.id) }) {
+                                    Icon(Icons.Outlined.Close, contentDescription = "Remove")
+                                }
+                            }
+                        }
+                        if (snippet.isNotBlank()) {
+                            Text(
+                                snippet,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Step 2: Output Format Dropdown + Step 3: Convert
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("2. Choose output format", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+
+                        ExposedDropdownMenuBox(
+                            expanded = dropdownExpanded,
+                            onExpandedChange = { dropdownExpanded = !dropdownExpanded }
+                        ) {
+                            OutlinedTextField(
+                                value = "${vm.convertTargetFormat.label} (.${vm.convertTargetFormat.ext})",
+                                onValueChange = {},
+                                readOnly = true,
+                                label = { Text("Convert to") },
+                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = dropdownExpanded) },
+                                modifier = Modifier.menuAnchor().fillMaxWidth()
+                            )
+                            ExposedDropdownMenu(
+                                expanded = dropdownExpanded,
+                                onDismissRequest = { dropdownExpanded = false }
+                            ) {
+                                DocFormat.entries.forEach { fmt ->
+                                    DropdownMenuItem(
+                                        text = { Text("${fmt.label} (.${fmt.ext})") },
+                                        onClick = {
+                                            vm.convertTargetFormat = fmt
+                                            dropdownExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        Text("3. Convert & save", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Button(
+                            onClick = { vm.runBatchConvert(vm.convertTargetFormat) },
+                            enabled = !vm.isConverting,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                if (queue.size > 1) "Convert all (${queue.size}) to ${vm.convertTargetFormat.label}"
+                                else "Convert to ${vm.convertTargetFormat.label}"
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = { vm.batchShareDocs(queue, vm.convertTargetFormat) },
+                                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Share")
+                            }
+                            if (queue.size == 1) {
+                                OutlinedButton(
+                                    onClick = { vm.printDoc(queue.first()) },
+                                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Outlined.Print, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Print")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item { WatermarkFooter(vm.settings.watermarkText) }
+    }
+}
+
+@Composable
+private fun WatermarkFooter(text: String) {
+    Text(
+        "${text.ifBlank { "edzone" }} · DocuSnap",
+        fontSize = 11.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        textAlign = TextAlign.Center
+    )
 }
 
 @Composable
@@ -426,7 +556,6 @@ private fun PageVerifyCard(
                 IconButton(onClick = onDelete) { Icon(Icons.Outlined.Delete, contentDescription = "Remove page", tint = MaterialTheme.colorScheme.error) }
             }
 
-            // Before / After toggles
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
                     FilterChip(
@@ -435,38 +564,15 @@ private fun PageVerifyCard(
                         label = { Text(if (showOriginal) "Showing photo" else "Show photo") }
                     )
                 }
-                item {
-                    FilterChip(
-                        selected = page.useLogos,
-                        onClick = onToggleLogos,
-                        label = { Text("Logos") }
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = page.useSignatures,
-                        onClick = onToggleSigs,
-                        label = { Text("Signatures") }
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = page.forceTable,
-                        onClick = onToggleTable,
-                        label = { Text("Force table") }
-                    )
-                }
+                item { FilterChip(selected = page.useLogos, onClick = onToggleLogos, label = { Text("Logos") }) }
+                item { FilterChip(selected = page.useSignatures, onClick = onToggleSigs, label = { Text("Signatures") }) }
+                item { FilterChip(selected = page.forceTable, onClick = onToggleTable, label = { Text("Force table") }) }
                 if (page.leftLogoPath != null || page.rightLogoPath != null) {
-                    item {
-                        AssistChip(
-                            onClick = onSaveLetterhead,
-                            label = { Text("Save letterhead") }
-                        )
-                    }
+                    item { AssistChip(onClick = onSaveLetterhead, label = { Text("Save letterhead") }) }
                 }
             }
 
-            if (showOriginal) {
+            if (showOriginal && page.imagePath.isNotBlank()) {
                 val bmp = remember(page.imagePath) {
                     runCatching { BitmapFactory.decodeFile(File(page.imagePath).absolutePath) }.getOrNull()
                 }
@@ -491,7 +597,7 @@ private fun PageVerifyCard(
 }
 
 @Composable
-private fun HistoryScreen(vm: MainViewModel, onOpen: (ScanDocument) -> Unit) {
+private fun HistoryScreen(vm: MainViewModel, onOpenConvert: (ScanDocument) -> Unit) {
     var query by remember { mutableStateOf("") }
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
 
@@ -518,11 +624,11 @@ private fun HistoryScreen(vm: MainViewModel, onOpen: (ScanDocument) -> Unit) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text("${chosen.size} selected", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { vm.batchExportDocs(chosen, DocFormat.PDF) }) { Text("Save PDF") }
-                    TextButton(onClick = { vm.batchExportDocs(chosen, DocFormat.DOCX) }) { Text("Save Word") }
+                    TextButton(onClick = { vm.batchExportDocs(chosen, DocFormat.PDF) }) { Text("PDF") }
+                    TextButton(onClick = { vm.batchExportDocs(chosen, DocFormat.DOCX) }) { Text("Word") }
                     TextButton(onClick = { vm.batchShareDocs(chosen, DocFormat.PDF) }) { Text("Share") }
                     IconButton(onClick = { selectedIds = emptySet() }) { Icon(Icons.Outlined.Close, contentDescription = "Clear") }
                 }
@@ -531,7 +637,7 @@ private fun HistoryScreen(vm: MainViewModel, onOpen: (ScanDocument) -> Unit) {
 
         if (filtered.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("No saved scans yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("No saved documents yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -543,7 +649,7 @@ private fun HistoryScreen(vm: MainViewModel, onOpen: (ScanDocument) -> Unit) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .border(1.dp, if (checked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
-                            .clickable { onOpen(doc) }
+                            .clickable { onOpenConvert(doc) }
                     ) {
                         Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(
@@ -643,7 +749,7 @@ private fun SettingsScreen(vm: MainViewModel) {
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Storage", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-                    Text("${vm.history.size} saved scan(s) stored offline on this device.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("${vm.history.size} saved document(s) stored offline on this device.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     OutlinedButton(
                         onClick = { vm.clearAllHistory() },
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),

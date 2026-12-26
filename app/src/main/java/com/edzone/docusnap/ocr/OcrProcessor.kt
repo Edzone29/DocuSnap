@@ -104,11 +104,60 @@ object OcrProcessor {
         return file.absolutePath
     }
 
+    /** Gently whiten paper shadows & boost text contrast for sharper ML Kit accuracy. */
+    private fun enhanceForOcr(src: Bitmap): Bitmap {
+        return try {
+            val w = src.width
+            val h = src.height
+            val pixels = IntArray(w * h)
+            src.getPixels(pixels, 0, w, 0, 0, w, h)
+
+            val hist = IntArray(256)
+            for (p in pixels) {
+                val lum = (Color.red(p) * 30 + Color.green(p) * 59 + Color.blue(p) * 11) / 100
+                hist[lum]++
+            }
+            val total = w * h
+            var acc = 0
+            var whitePt = 228
+            for (v in 255 downTo 0) {
+                acc += hist[v]
+                if (acc >= total * 0.16) {
+                    whitePt = v.coerceAtLeast(155)
+                    break
+                }
+            }
+            val blackPt = (whitePt - 120).coerceIn(0, 95)
+            val span = (whitePt - blackPt).coerceAtLeast(40).toFloat()
+
+            for (i in pixels.indices) {
+                val p = pixels[i]
+                val lum = (Color.red(p) * 30 + Color.green(p) * 59 + Color.blue(p) * 11) / 100f
+                val norm = ((lum - blackPt) / span).coerceIn(0f, 1f)
+                val curved = when {
+                    norm > 0.80f -> 1f
+                    norm < 0.28f -> 0f
+                    else -> (norm - 0.28f) / 0.52f
+                }
+                val g = (curved * 255f).toInt().coerceIn(0, 255)
+                pixels[i] = Color.rgb(g, g, g)
+            }
+            Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+        } catch (_: Exception) {
+            src
+        }
+    }
+
     /** Process a single page Bitmap with bundled offline ML Kit OCR + region extraction. */
     suspend fun processBitmap(bmp: Bitmap, scansDir: File): ScannedPage {
         val pageImagePath = saveBitmap(scansDir, "page", bmp, asPng = false)
-        val input = InputImage.fromBitmap(bmp, 0)
-        val visionText: Text = recognizer.process(input).await()
+        val enhanced = enhanceForOcr(bmp)
+        val input = InputImage.fromBitmap(enhanced, 0)
+        val visionText: Text = try {
+            recognizer.process(input).await()
+        } finally {
+            if (enhanced !== bmp) enhanced.recycle()
+        }
 
         val allLines = visionText.textBlocks
             .flatMap { it.lines }
