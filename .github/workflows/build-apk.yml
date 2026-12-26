@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -29,9 +32,18 @@ jobs:
       - name: Rename APK
         run: cp app/build/outputs/apk/release/app-release.apk DocuSnap-native.apk
 
-      - name: Upload DocuSnap-native.apk
+      - name: Upload DocuSnap-native.apk artifact
         uses: actions/upload-artifact@v4
         with:
           name: DocuSnap-native-APK
           path: DocuSnap-native.apk
           retention-days: 30
+
+      - name: Publish direct APK download (GitHub Release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: DocuSnap Native (Latest APK)
+          body: Direct installable Android APK built automatically by GitHub Actions.
+          files: DocuSnap-native.apk
+          prerelease: false
